@@ -1,0 +1,13 @@
+[Unit]
+Description=USB passthrough web manager for KVM/libvirt
+Documentation=https://github.com/Melieahs/usb-passthrough-web
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/usb-passthrough-web
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

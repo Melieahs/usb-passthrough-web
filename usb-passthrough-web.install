@@ -1,0 +1,25 @@
+post_install() {
+  cat <<'MSG'
+==> usb-passthrough-web 已安装
+
+首次使用：
+  1. 生成登录密码：  usb-passthrough-web --init
+  2. 启动服务：      systemctl --user enable --now usb-passthrough-web
+  3. 浏览器打开：    http://<本机IP>:8765/
+
+配置：~/.config/usb-passthrough-web/config.json
+MSG
+}
+
+post_upgrade() {
+  cat <<'MSG'
+==> usb-passthrough-web 已升级，重启服务生效：
+      systemctl --user restart usb-passthrough-web
+MSG
+}
+
+pre_remove() {
+  cat <<'MSG'
+==> 提示：用户配置 ~/.config/usb-passthrough-web/ 不会被删除
+MSG
+}
