@@ -9,14 +9,15 @@ license=('MIT')
 depends=('python' 'libvirt')
 optdepends=('ufw: 限制网页访问来源')
 install="$pkgname.install"
-source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('d7fc2f27bc066aca2418ee2923a1638de0617633b8c5f783ce47fb9ac8378d58')
+source=("usb-passthrough-web.py"
+        "usb-passthrough-web.service"
+        "README.md"
+        "LICENSE")
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 package() {
-  cd "$srcdir/$pkgname-$pkgver"
-
-  install -Dm755 usb-passthrough-web.py "$pkgdir/usr/bin/usb-passthrough-web"
-  install -Dm644 LICENSE             "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 README.md           "$pkgdir/usr/share/doc/$pkgname/README.md"
-  install -Dm644 usb-passthrough-web.service "$pkgdir/usr/lib/systemd/user/$pkgname.service"
+  install -Dm755 "$srcdir/usb-passthrough-web.py"      "$pkgdir/usr/bin/usb-passthrough-web"
+  install -Dm644 "$srcdir/LICENSE"                       "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$srcdir/README.md"                     "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 "$srcdir/usb-passthrough-web.service"  "$pkgdir/usr/lib/systemd/user/$pkgname.service"
 }
