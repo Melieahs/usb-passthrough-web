@@ -21,6 +21,8 @@ usb-passthrough-web — 用浏览器管理 KVM 虚拟机的 USB 直通
 
 依赖：python3（仅标准库）、libvirt（virsh）、当前用户在 libvirt 组里。
 """
+import contextlib
+import fcntl
 import getpass
 import hashlib
 import hmac
@@ -29,13 +31,16 @@ import json
 import os
 import re
 import secrets
+import shlex
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import urllib.parse
 
 APP      = "usb-passthrough-web"
+PLUGIN_AUTO_SERVICE = "usb-passthrough-cockpit-auto.service"
 CFG_DIR  = os.path.expanduser(os.environ.get("USB_WEB_CFG", "~/.config/usb-passthrough-web"))
 CFG_F    = os.path.join(CFG_DIR, "config.json")
 LOCK     = threading.Lock()
@@ -56,10 +61,40 @@ def load_cfg() -> dict:
     return cfg
 
 
-def save_cfg(cfg: dict):
+@contextlib.contextmanager
+def cfg_lock():
+    """跨进程排他锁：与 Cockpit 插件共用同一个 <config>.lock 文件。"""
     os.makedirs(CFG_DIR, exist_ok=True)
-    with open(CFG_F, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
+    fd = os.open(CFG_F + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def save_cfg(cfg: dict):
+    """原子写入配置，避免与 Cockpit 插件同时读写时产生半截文件。"""
+    os.makedirs(CFG_DIR, exist_ok=True)
+    try:
+        mode = os.stat(CFG_F).st_mode & 0o777
+    except OSError:
+        mode = 0o644
+    fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".json", dir=CFG_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, CFG_F)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 # ------------------------------------------------------------------ 鉴权
@@ -95,19 +130,21 @@ def session_token(cfg: dict) -> str:
 
 
 def set_password(pw: str):
-    cfg = ensure_secret(load_cfg())
-    cfg["password"] = hash_pw(pw)
-    save_cfg(cfg)
+    with cfg_lock():
+        cfg = ensure_secret(load_cfg())
+        cfg["password"] = hash_pw(pw)
+        save_cfg(cfg)
 
 
 def init_random_password() -> str:
-    cfg = ensure_secret(load_cfg())
-    if cfg.get("password"):
-        return ""
-    pw = secrets.token_urlsafe(9)
-    cfg["password"] = hash_pw(pw)
-    save_cfg(cfg)
-    return pw
+    with cfg_lock():
+        cfg = ensure_secret(load_cfg())
+        if cfg.get("password"):
+            return ""
+        pw = secrets.token_urlsafe(9)
+        cfg["password"] = hash_pw(pw)
+        save_cfg(cfg)
+        return pw
 
 
 # ------------------------------------------------------------------ libvirt
@@ -215,22 +252,63 @@ def set_fixed(vm: str, dev: str, on: bool) -> tuple:
 
 
 # ------------------------------------------------------------------ 自动直通
+def plugin_auto_daemon_handles(target_cfg: str) -> bool:
+    """Cockpit 插件的后台服务是否正在运行，并且读取的是同一份配置文件。
+
+    若是，则由插件守护进程负责自动直通，本进程不再重复扫描/挂载。
+    """
+    target = os.path.realpath(target_cfg)
+    for scope in ("system", "user"):
+        cmd = ["systemctl"]
+        if scope == "user":
+            cmd.append("--user")
+        cmd += ["show", "-p", "ActiveState", "-p", "Environment", PLUGIN_AUTO_SERVICE]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=4)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if p.returncode != 0:
+            continue
+        props = {}
+        for line in p.stdout.splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                props[key.strip()] = value.strip()
+        if props.get("ActiveState") != "active":
+            continue
+        try:
+            tokens = shlex.split(props.get("Environment", ""))
+        except ValueError:
+            tokens = props.get("Environment", "").split()
+        for token in tokens:
+            if token.startswith("USB_PASSTHROUGH_CONFIG="):
+                candidate = token.split("=", 1)[1]
+                if candidate and os.path.realpath(candidate) == target:
+                    return True
+    return False
+
+
+def auto_tick():
+    cfg = load_cfg()
+    rules = cfg.get("auto") or {}
+    if not rules or plugin_auto_daemon_handles(CFG_F):
+        return
+    running = set(virsh("list", "--state-running", "--name").stdout.split())
+    for vm, ids in list(rules.items()):
+        if not ids or vm not in running:
+            continue
+        have = attached_ids(vm)
+        for d in list_devices():
+            if d["id"] in ids and d["id"] not in have:
+                ok, out = hotplug(vm, d["id"], True)
+                if ok:
+                    print(f"[auto] {vm} <- {d['id']}", flush=True)
+
+
 def auto_loop():
     while True:
         try:
-            cfg = load_cfg()
-            rules = cfg.get("auto") or {}
-            if rules:
-                running = set(virsh("list", "--state-running", "--name").stdout.split())
-                for vm, ids in list(rules.items()):
-                    if not ids or vm not in running:
-                        continue
-                    have = attached_ids(vm)
-                    for d in list_devices():
-                        if d["id"] in ids and d["id"] not in have:
-                            ok, out = hotplug(vm, d["id"], True)
-                            if ok:
-                                print(f"[auto] {vm} <- {d['id']}", flush=True)
+            auto_tick()
         except Exception as e:
             print("[auto] error:", e, flush=True)
         threading.Event().wait(2)
@@ -441,7 +519,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n).decode("utf-8", "replace")
         pw = urllib.parse.parse_qs(body).get("password", [""])[0]
-        cfg = ensure_secret(load_cfg())
+        with cfg_lock():
+            cfg = ensure_secret(load_cfg())
         if not cfg.get("password") or not verify_pw(pw, cfg["password"]):
             return self._send(200, LOGIN.replace("__ERR__", "密码错误"))
         self.send_response(302)
@@ -464,7 +543,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
 
-        cfg0 = ensure_secret(load_cfg())
+        with cfg_lock():
+            cfg0 = ensure_secret(load_cfg())
         if not self._authed(cfg0):
             if path.startswith("/api/"):
                 msg = "未登录" if cfg0.get("password") else "尚未设置密码，请运行 usb-passthrough-web --init"
@@ -480,19 +560,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, PAGE)
 
         if path == "/api/vms":
-            cfg = load_cfg()
             vms = list_vms()
-            if not cfg.get("vm") or cfg["vm"] not in [v["name"] for v in vms]:
-                run = [v["name"] for v in vms if v["running"]]
-                cfg["vm"] = run[0] if run else (vms[0]["name"] if vms else "")
-                save_cfg(cfg)
+            with cfg_lock():
+                cfg = load_cfg()
+                if not cfg.get("vm") or cfg["vm"] not in [v["name"] for v in vms]:
+                    run = [v["name"] for v in vms if v["running"]]
+                    cfg["vm"] = run[0] if run else (vms[0]["name"] if vms else "")
+                    save_cfg(cfg)
             return self._json({"ok": True, "vms": vms, "selected": cfg["vm"]})
 
         if path == "/api/select":
-            cfg = load_cfg()
             if vm and vm in [v["name"] for v in list_vms()]:
-                cfg["vm"] = vm
-                save_cfg(cfg)
+                with cfg_lock():
+                    cfg = load_cfg()
+                    cfg["vm"] = vm
+                    save_cfg(cfg)
                 return self._json({"ok": True, "vm": vm})
             return self._json({"ok": False, "msg": "虚拟机不存在"}, 400)
 
@@ -522,7 +604,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/auto":
             if not valid:
                 return self._json({"ok": False, "msg": "id 格式错误"}, 400)
-            with LOCK:
+            with LOCK, cfg_lock():
                 cfg = load_cfg()
                 auto = cfg.setdefault("auto", {}).setdefault(vm, [])
                 if on and dev not in auto:

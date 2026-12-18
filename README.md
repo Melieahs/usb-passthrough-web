@@ -87,6 +87,16 @@ systemctl --user enable --now usb-passthrough-web
 
 改完 `systemctl --user restart usb-passthrough-web`。
 
+## 与 Cockpit 插件共享自动直通
+
+如果同时安装了 `cockpit-usb-passthrough`（其后台服务 `usb-passthrough-cockpit-auto.service`
+通过 `USB_PASSTHROUGH_CONFIG` 使用同一份 `~/.config/usb-passthrough-web/config.json`）：
+
+- 两个界面共享同一份 `auto` 规则，插件只更新 `auto`，本文件的其它字段保持不变。
+- 配置文件读写使用 `<config>.lock` 跨进程文件锁和原子替换，避免并发覆盖。
+- 当插件后台服务正在运行且使用同一配置时，本程序的自动直通循环会让出扫描，由插件服务负责挂载，
+  避免两个守护进程重复操作；插件服务未运行或使用不同配置时，仍由本程序扫描。
+
 ## 安全
 
 网页本身有密码登录（cookie 会话），但仍建议监听地址用防火墙限制来源——
